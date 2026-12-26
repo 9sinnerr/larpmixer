@@ -5,10 +5,12 @@ using AC = dsp::IIR::ArrayCoefficients<float>;
 
 struct P { const char* id; const char* name; int mod; float lo, hi, def; const char* choices; };
 static const P params[] = {
+ {"f1","FRECUENCIA",0,20,250,80,0},{"g1","GANANCIA",0,-15,15,0,0},
+ {"f2","FRECUENCIA",0,200,600,300,0},{"g2","GANANCIA",0,-15,15,0,0},
+ {"f3","FRECUENCIA",0,500,2000,1000,0},{"g3","GANANCIA",0,-15,15,0,0},
+ {"f4","FRECUENCIA",0,1500,6000,3000,0},{"g4","GANANCIA",0,-15,15,0,0},
+ {"f5","FRECUENCIA",0,5000,20000,10000,0},{"g5","GANANCIA",0,-15,15,0,0},
  {"hp","PASA ALTOS",0,20,500,20,0},{"lp","PASA BAJOS",0,2000,20000,20000,0},
- {"f1","FREC 1",0,40,800,150,0},{"g1","GAN 1",0,-18,18,0,0},{"q1","Q 1",0,.2f,8,1,0},
- {"f2","FREC 2",0,200,6000,1000,0},{"g2","GAN 2",0,-18,18,0,0},{"q2","Q 2",0,.2f,8,1,0},
- {"f3","FREC 3",0,1500,18000,6000,0},{"g3","GAN 3",0,-18,18,0,0},{"q3","Q 3",0,.2f,8,1,0},
  {"dsf","FRECUENCIA",1,3000,10000,6000,0},{"dst","UMBRAL",1,-60,0,-30,0},{"dsr","RANGO",1,0,18,8,0},
  {"fin","INPUT",2,0,36,12,0},{"fout","OUTPUT",2,-24,24,-6,0},{"fat","ATAQUE ms",2,.02f,.8f,.2f,0},{"frl","RELEASE ms",2,50,1100,250,0},{"fra","RATIO",2,0,3,0,"4:1,8:1,12:1,20:1"},
  {"opr","REDUCCION",3,0,100,30,0},{"opg","GANANCIA",3,0,24,3,0},{"opm","MODO",3,0,1,0,"COMP,LIMIT"},
@@ -29,7 +31,7 @@ static float over (float db, float thr, float knee) {
 
 struct Larp : AudioProcessor {
   AudioProcessorValueTreeState state { *this, nullptr, "s", layout() };
-  dsp::IIR::Filter<float> filt[8][2];
+  dsp::IIR::Filter<float> filt[10][2];
   dsp::LinkwitzRileyFilter<float> split;
   float eDs = 0, eF = 0, eFast = 0, eSlow = 0, eD = 0;
   std::atomic<float> meter { 0 };
@@ -54,16 +56,16 @@ struct Larp : AudioProcessor {
     auto f = [this] (float x) { return jmin (x, (float) sr * .45f); };
     if (i == 0) return AC::makeHighPass (sr, f (v ("hp")));
     if (i == 1) return AC::makeLowPass (sr, f (v ("lp")));
-    if (i < 5) { String n (i - 1); return AC::makePeakFilter (sr, f (v (("f" + n).toRawUTF8())), v (("q" + n).toRawUTF8()), Decibels::decibelsToGain (v (("g" + n).toRawUTF8()))); }
+    if (i < 7) { String n (i - 1); return AC::makePeakFilter (sr, f (v (("f" + n).toRawUTF8())), 1.0f, Decibels::decibelsToGain (v (("g" + n).toRawUTF8()))); }
     static const float fr[3][5] = {{30,50,100,200,400},{400,800,1500,3000,5000},{5000,7000,10000,12500,15000}};
     const char* fi[] = {"alf","amf","ahf"}; const char* gi[] = {"alg","amg","ahg"};
-    int b = i - 5; float hz = f (fr[b][(int) v (fi[b])]), g = std::round (v (gi[b]) / 2) * 2, lin = Decibels::decibelsToGain (g);
+    int b = i - 7; float hz = f (fr[b][(int) v (fi[b])]), g = std::round (v (gi[b]) / 2) * 2, lin = Decibels::decibelsToGain (g);
     float q = .5f + std::abs (g) * .12f;
     if (b == 0) return AC::makeLowShelf (sr, hz, .707f, lin);
     if (b == 2) return AC::makeHighShelf (sr, hz, .707f, lin);
     return AC::makePeakFilter (sr, hz, q, lin);
   }
-  void update() { for (int i = 0; i < 8; ++i) for (auto& f : filt[i]) *f.coefficients = eq (i); }
+  void update() { for (int i = 0; i < 10; ++i) for (auto& f : filt[i]) *f.coefficients = eq (i); }
   void prepareToPlay (double rate, int block) override {
     sr = rate; update();
     for (auto& a : filt) for (auto& f : a) f.reset();
@@ -91,7 +93,7 @@ struct Larp : AudioProcessor {
     float da = coef (v ("da"), sr), dre = coef (v ("dre"), sr), out = lin (v ("out")), peak = 0;
     for (int n = 0; n < buf.getNumSamples(); ++n) {
       float x[2] = {0, 0};
-      for (int c = 0; c < nc; ++c) { x[c] = buf.getSample (c, n); if (o[0]) for (int i = 0; i < 5; ++i) x[c] = filt[i][c].processSample (x[c]); }
+      for (int c = 0; c < nc; ++c) { x[c] = buf.getSample (c, n); if (o[0]) for (int i = 0; i < 7; ++i) x[c] = filt[i][c].processSample (x[c]); }
       auto level = [&] { return jmax (std::abs (x[0]), std::abs (x[1])); };
       if (o[1]) {
         float low[2] = {0, 0}, high[2] = {0, 0};
@@ -116,7 +118,7 @@ struct Larp : AudioProcessor {
         for (int c = 0; c < nc; ++c) x[c] *= 1 - dm + dm * g;
       }
       for (int c = 0; c < nc; ++c) {
-        if (o[5]) { for (int i = 5; i < 8; ++i) x[c] = filt[i][c].processSample (x[c]); x[c] *= out; }
+        if (o[5]) { for (int i = 7; i < 10; ++i) x[c] = filt[i][c].processSample (x[c]); x[c] *= out; }
         buf.setSample (c, n, x[c]); peak = jmax (peak, std::abs (x[c]));
       }
       ring[pos++] = nc > 1 ? .5f * (buf.getSample (0, n) + buf.getSample (1, n)) : buf.getSample (0, n);
@@ -230,7 +232,14 @@ struct Ed : AudioProcessorEditor, Timer {
     for (int i = 0; i < knobs.size(); ++i) {
       bool vis = params[i].mod == m; knobs[i]->setVisible (vis); names[i]->setVisible (vis);
       if (! vis) continue;
-      int cols = m == 0 ? 6 : 4, x = 250 + (k % cols) * (690 / cols), y = 320 + (k / cols) * 160;
+      if (m == 0) {
+        bool cut = k >= 10;
+        int col = cut ? (k - 10) * 4 : k / 2, x = 250 + col * 138;
+        int y = cut ? 582 : 332 + (k % 2) * 122;
+        names[i]->setBounds (x, y, 138, 18); knobs[i]->setBounds (x, y + 18, 138, cut ? 78 : 102); ++k;
+        continue;
+      }
+      int cols = 4, x = 250 + (k % cols) * (690 / cols), y = 320 + (k / cols) * 160;
       names[i]->setBounds (x, y, 690 / cols, 20); knobs[i]->setBounds (x, y + 20, 690 / cols, 125); ++k;
     }
     repaint();
@@ -266,11 +275,19 @@ struct Ed : AudioProcessorEditor, Timer {
     for (int i = 0; i < 231; ++i) area.lineTo (gr.getX() + i * 3, gr.getBottom() - spec[i] * (gr.getHeight() - 4));
     area.lineTo (gr.getRight(), gr.getBottom()); area.closeSubPath();
     g.setColour (ink.withAlpha (.28f)); g.fillPath (area);
-    dsp::IIR::Coefficients<float> c[8]; for (int i = 0; i < 8; ++i) c[i] = p.eq (i);
+    if (sel == 0) {
+      const char* band[] = {"GRAVES", "MEDIOS GRAVES", "MEDIOS", "MEDIOS AGUDOS", "AGUDOS"};
+      g.setFont (font (18));
+      for (int i = 0; i < 5; ++i) {
+        g.setColour (Colours::black.withAlpha (.35f)); g.fillRoundedRectangle (253.f + i * 138, 310.f, 132.f, 266.f, 6);
+        g.setColour (amber); g.drawText (band[i], 250 + i * 138, 312, 138, 20, Justification::centred);
+      }
+    }
+    dsp::IIR::Coefficients<float> c[10]; for (int i = 0; i < 10; ++i) c[i] = p.eq (i);
     Path path;
     for (int x = 0; x <= 690; x += 3) {
       double hz = 20 * std::pow (1000.0, x / 690.0), mag = 1;
-      for (int i = 0; i < 8; ++i) if (p.on (i < 5 ? 0 : 5)) mag *= c[i].getMagnitudeForFrequency (hz, p.sr);
+      for (int i = 0; i < 10; ++i) if (p.on (i < 7 ? 0 : 5)) mag *= c[i].getMagnitudeForFrequency (hz, p.sr);
       float y = gr.getCentreY() - jlimit (-24.f, 24.f, (float) Decibels::gainToDecibels (mag)) / 24 * 100;
       if (x == 0) path.startNewSubPath (gr.getX(), y); else path.lineTo (gr.getX() + x, y);
     }
