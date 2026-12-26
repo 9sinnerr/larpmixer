@@ -34,6 +34,9 @@ struct Larp : AudioProcessor {
   float eDs = 0, eF = 0, eFast = 0, eSlow = 0, eD = 0;
   std::atomic<float> meter { 0 };
   double sr = 44100;
+  float ring[2048] {}, snap[2048] {};
+  int pos = 0;
+  std::atomic<bool> ready { false };
   Larp() : AudioProcessor (BusesProperties().withInput ("In", AudioChannelSet::stereo()).withOutput ("Out", AudioChannelSet::stereo())) {}
   static AudioProcessorValueTreeState::ParameterLayout layout() {
     AudioProcessorValueTreeState::ParameterLayout l;
@@ -116,6 +119,8 @@ struct Larp : AudioProcessor {
         if (o[5]) { for (int i = 5; i < 8; ++i) x[c] = filt[i][c].processSample (x[c]); x[c] *= out; }
         buf.setSample (c, n, x[c]); peak = jmax (peak, std::abs (x[c]));
       }
+      ring[pos++] = nc > 1 ? .5f * (buf.getSample (0, n) + buf.getSample (1, n)) : buf.getSample (0, n);
+      if (pos == 2048) { pos = 0; if (! ready.load()) { std::copy (ring, ring + 2048, snap); ready = true; } }
     }
     meter = peak;
   }
@@ -171,7 +176,12 @@ struct Look : LookAndFeel_V4 {
 struct Ed : AudioProcessorEditor, Timer {
   Larp& p; Look look; int sel = 0; float level = 0;
   OwnedArray<Slider> knobs; OwnedArray<Label> names; OwnedArray<AudioProcessorValueTreeState::SliderAttachment> sa;
-  TextButton tab[6]; TextButton power { "ENCENDIDO" };
+  TextButton tab[6]; TextButton power { "ENCENDIDO" }, pick { "PONER FONDO" }, clear { "QUITAR FONDO" }, reset { "REINICIAR" }, resetAll { "TODO" };
+  dsp::FFT fft { 11 };
+  dsp::WindowingFunction<float> win { 2048, dsp::WindowingFunction<float>::hann };
+  float data[4096] {}, spec[231] {};
+  Image bg;
+  std::unique_ptr<FileChooser> chooser;
   std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> pa;
   Ed (Larp& pr) : AudioProcessorEditor (pr), p (pr) {
     setLookAndFeel (&look);
@@ -184,9 +194,34 @@ struct Ed : AudioProcessorEditor, Timer {
     }
     for (int m = 0; m < 6; ++m) { addAndMakeVisible (tab[m]); tab[m].setButtonText (mods[m]); tab[m].onClick = [this, m] { select (m); }; }
     addAndMakeVisible (power); power.setClickingTogglesState (true);
-    setSize (960, 680); select (0); startTimerHz (20);
+    addAndMakeVisible (pick); addAndMakeVisible (clear);
+    pick.onClick = [this] {
+      chooser = std::make_unique<FileChooser> ("Elige una imagen", File(), "*.png;*.jpg;*.jpeg");
+      chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this] (const FileChooser& fc) {
+        auto f = fc.getResult();
+        if (! f.existsAsFile()) return;
+        p.state.state.setProperty ("bg", f.getFullPathName(), nullptr);
+        loadBg();
+      });
+    };
+    clear.onClick = [this] { p.state.state.removeProperty ("bg", nullptr); loadBg(); };
+    addAndMakeVisible (reset); addAndMakeVisible (resetAll);
+    reset.onClick = [this] { resetKnobs (sel); };
+    resetAll.onClick = [this] { resetKnobs (-1); };
+    loadBg();
+    setSize (960, 680); select (0); startTimerHz (30);
   }
   ~Ed() override { setLookAndFeel (nullptr); }
+  void resetKnobs (int m) {
+    for (auto& q : params)
+      if (m < 0 || q.mod == m)
+        if (auto* a = p.state.getParameter (q.id)) { a->beginChangeGesture(); a->setValueNotifyingHost (a->getDefaultValue()); a->endChangeGesture(); }
+  }
+  void loadBg() {
+    auto path = p.state.state.getProperty ("bg").toString();
+    bg = path.isEmpty() ? Image() : ImageFileFormat::loadFrom (File (path));
+    repaint();
+  }
   void select (int m) {
     sel = m; pa.reset();
     pa = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (p.state, "on" + String (m), power);
@@ -200,11 +235,26 @@ struct Ed : AudioProcessorEditor, Timer {
     }
     repaint();
   }
-  void resized() override { for (int m = 0; m < 6; ++m) tab[m].setBounds (20, 90 + m * 58, 210, 52); power.setBounds (20, 460, 210, 46); }
-  void timerCallback() override { level = jmax (p.meter.load(), level * .85f); repaint(); }
+  void resized() override { for (int m = 0; m < 6; ++m) tab[m].setBounds (20, 90 + m * 58, 210, 52); power.setBounds (20, 460, 210, 46); reset.setBounds (20, 512, 103, 42); resetAll.setBounds (127, 512, 103, 42); pick.setBounds (20, 560, 210, 42); clear.setBounds (20, 608, 210, 42); }
+  void timerCallback() override { level = jmax (p.meter.load(), level * .85f);
+    if (p.ready.load()) {
+      std::fill (data, data + 4096, 0.f); std::copy (p.snap, p.snap + 2048, data); p.ready = false;
+      win.multiplyWithWindowingTable (data, 2048); fft.performFrequencyOnlyForwardTransform (data);
+    } else for (auto& d : data) d *= .7f;
+    for (int i = 0; i < 231; ++i) {
+      auto bin = [this] (int px) { return jlimit (1, 1023, (int) (20 * std::pow (1000.0, px / 690.0) * 2048 / p.sr)); };
+      int a = bin (i * 3), b = jmax (a, bin (i * 3 + 3));
+      float m = 0; for (int k = a; k <= b; ++k) m = jmax (m, data[k]);
+      float t = jlimit (0.f, 1.f, (Decibels::gainToDecibels (m / 1024, -100.f) + 80) / 80);
+      spec[i] = jmax (t, spec[i] - .03f);
+    }
+    repaint();
+  }
   void paint (Graphics& g) override {
     g.setGradientFill ({ Colour (0xffb4b4ae), 690, 40, Colour (0xff1d1d1b), 200, 520, true }); g.fillAll();
     g.setGradientFill ({ Colour (0xccb8921f), 0, 680, Colour (0x00b8921f), 420, 360, false }); g.fillAll();
+    if (bg.isValid()) { g.drawImage (bg, getLocalBounds().toFloat(), RectanglePlacement::fillDestination);
+                        g.setColour (Colours::black.withAlpha (.35f)); g.fillAll(); }
     g.setColour (ink); g.setFont (font (42)); g.drawText ("LARPMIXER", 24, 20, 320, 46, Justification::left);
     g.setColour (amber); g.fillRect (24, 68, 220, 3);
     g.setColour (Colours::black.withAlpha (.7f)); g.fillRect (720, 36, 220, 16);
@@ -212,6 +262,10 @@ struct Ed : AudioProcessorEditor, Timer {
     Rectangle<float> gr (250, 90, 690, 215);
     g.setColour (Colours::black.withAlpha (.75f)); g.fillRoundedRectangle (gr, 6);
     g.setColour (Colours::white.withAlpha (.2f)); g.drawHorizontalLine ((int) gr.getCentreY(), gr.getX(), gr.getRight());
+    Path area; area.startNewSubPath (gr.getX(), gr.getBottom());
+    for (int i = 0; i < 231; ++i) area.lineTo (gr.getX() + i * 3, gr.getBottom() - spec[i] * (gr.getHeight() - 4));
+    area.lineTo (gr.getRight(), gr.getBottom()); area.closeSubPath();
+    g.setColour (ink.withAlpha (.28f)); g.fillPath (area);
     dsp::IIR::Coefficients<float> c[8]; for (int i = 0; i < 8; ++i) c[i] = p.eq (i);
     Path path;
     for (int x = 0; x <= 690; x += 3) {
